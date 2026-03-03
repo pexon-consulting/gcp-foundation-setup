@@ -1,0 +1,248 @@
+name: "Enterprise Infrastructure Pipeline"
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+# Prevent parallel runs on the same branch from causing state lock errors
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write # Required for GCP WIF
+
+env:
+  CONFIG_FILE: bootstrap/states/foundation-config-0000.json
+  OPENTOFU_VERSION: "1.11.5"
+  TERRAGRUNT_VERSION: "1.0.0"
+
+jobs:
+  # ============================================================================
+  # STAGE 1: PLAN TEST (Runs on PR & Push)
+  # ============================================================================
+  plan-test:
+    name: "Plan: Test Environment"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ⚙️ Setup Environment
+        uses: ./.github/actions/setup-terragrunt-gcp
+        with:
+          config_file: ${{ env.CONFIG_FILE }}
+          opentofu_version: ${{ env.OPENTOFU_VERSION }}
+          terragrunt_version: ${{ env.TERRAGRUNT_VERSION }}
+
+      - name: 🏗️ Terragrunt Init (Test)
+        working-directory: ./infrastructure/test
+        run: terragrunt init
+
+      - name: 🧹 Terragrunt Format & Validate
+        working-directory: ./infrastructure/test
+        run: |
+          terragrunt hcl fmt -check
+          terragrunt validate
+
+      - name: 🔍 Run Static Analysis (tfsec)
+        uses: aquasecurity/tfsec-pr-commenter-action@v1.3.1
+        with:
+          working_directory: ./infrastructure/test
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 📋 Terragrunt Plan
+        id: plan
+        working-directory: ./infrastructure/test
+        run: terragrunt plan -no-color -out=tfplan
+        continue-on-error: true
+
+      - name: 📤 Upload Terragrunt Plan Artifact
+        if: steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-tfplan
+          path: ./infrastructure/test/tfplan
+          retention-days: 5
+
+      - name: 💬 Comment PR with Test Plan
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        env:
+          # Truncate to avoid hitting GitHub API comment limits
+          PLAN: "terragrunt\n${{ steps.plan.outputs.stdout }}"
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const planLimit = 60000;
+            let planOutput = process.env.PLAN;
+            if (planOutput.length > planLimit) {
+              planOutput = planOutput.substring(0, planLimit) + '\n\n... (Plan truncated due to length)';
+            }
+            const output = `#### 🧪 Test Environment Plan 📖 \`${{ steps.plan.outcome }}\`
+
+            <details><summary>Show Test Plan</summary>
+
+            \`\`\`hcl\n
+            ${planOutput}
+            \`\`\`
+
+            </details>`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output
+            })
+
+      - name: Enforce Test Plan Status
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
+
+  # ============================================================================
+  # STAGE 2: PLAN PROD (Runs on PR & Push)
+  # ============================================================================
+  plan-prod:
+    name: "Plan: Prod Environment"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ⚙️ Setup Environment
+        uses: ./.github/actions/setup-terragrunt-gcp
+        with:
+          config_file: ${{ env.CONFIG_FILE }}
+          opentofu_version: ${{ env.OPENTOFU_VERSION }}
+          terragrunt_version: ${{ env.TERRAGRUNT_VERSION }}
+
+      - name: 🏗️ Terragrunt Init (Prod)
+        working-directory: ./infrastructure/prod
+        run: terragrunt init
+
+      - name: 🧹 Terragrunt Format & Validate
+        working-directory: ./infrastructure/prod
+        run: |
+          terragrunt hcl fmt -check
+          terragrunt validate
+
+      - name: 🔍 Run Static Analysis (tfsec)
+        uses: aquasecurity/tfsec-pr-commenter-action@v1.3.1
+        with:
+          working_directory: ./infrastructure/prod
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 📋 Terragrunt Plan
+        id: plan
+        working-directory: ./infrastructure/prod
+        run: terragrunt plan -no-color -out=tfplan
+        continue-on-error: true
+
+      - name: 📤 Upload Terragrunt Plan Artifact
+        if: steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prod-tfplan
+          path: ./infrastructure/prod/tfplan
+          retention-days: 5
+
+      - name: 💬 Comment PR with Prod Plan
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        env:
+          PLAN: "terragrunt\n${{ steps.plan.outputs.stdout }}"
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const planLimit = 60000;
+            let planOutput = process.env.PLAN;
+            if (planOutput.length > planLimit) {
+              planOutput = planOutput.substring(0, planLimit) + '\n\n... (Plan truncated due to length)';
+            }
+            const output = `#### 🚀 Prod Environment Plan 📖 \`${{ steps.plan.outcome }}\`
+
+            <details><summary>Show Prod Plan</summary>
+
+            \`\`\`hcl\n
+            ${planOutput}
+            \`\`\`
+
+            </details>`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output
+            })
+
+      - name: Enforce Prod Plan Status
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
+
+  # ============================================================================
+  # STAGE 3: APPLY TEST (Runs ONLY on Merge to Main)
+  # ============================================================================
+  apply-test:
+    name: "Apply: Test Environment"
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [plan-test, plan-prod]
+    runs-on: ubuntu-latest
+    environment: test # Tracks deployment history in GitHub
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ⚙️ Setup Environment
+        uses: ./.github/actions/setup-terragrunt-gcp
+        with:
+          config_file: ${{ env.CONFIG_FILE }}
+          opentofu_version: ${{ env.OPENTOFU_VERSION }}
+          terragrunt_version: ${{ env.TERRAGRUNT_VERSION }}
+
+      - name: 📥 Download Terragrunt Plan Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: test-tfplan
+          path: ./infrastructure/test
+
+      - name: 🏗️ Terragrunt Apply (Test)
+        working-directory: ./infrastructure/test
+        run: |
+          terragrunt init
+          terragrunt apply -auto-approve tfplan
+
+  # ============================================================================
+  # STAGE 4: APPLY PROD (Runs ONLY on Merge to Main, REQUIRES APPROVAL)
+  # ============================================================================
+  apply-prod:
+    name: "Apply: Prod Environment"
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: apply-test
+    runs-on: ubuntu-latest
+    environment: prod # Triggers the manual approval gate!
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ⚙️ Setup Environment
+        uses: ./.github/actions/setup-terragrunt-gcp
+        with:
+          config_file: ${{ env.CONFIG_FILE }}
+          opentofu_version: ${{ env.OPENTOFU_VERSION }}
+          terragrunt_version: ${{ env.TERRAGRUNT_VERSION }}
+
+      - name: 📥 Download Terragrunt Plan Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: prod-tfplan
+          path: ./infrastructure/prod
+
+      - name: 🏗️ Terragrunt Apply (Prod)
+        working-directory: ./infrastructure/prod
+        run: |
+          terragrunt init
+          terragrunt apply -auto-approve tfplan

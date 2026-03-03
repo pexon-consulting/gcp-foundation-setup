@@ -1,0 +1,40 @@
+name: "Setup GCP, OpenTofu, and Terragrunt"
+description: "Reads config, authenticates to GCP via WIF, and sets up OpenTofu & Terragrunt."
+
+inputs:
+  config_file:
+    description: "Path to the foundation JSON config file"
+    required: true
+  opentofu_version:
+    description: "The version of OpenTofu to install"
+    required: true
+  terragrunt_version:
+    description: "The version of Terragrunt to install"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: 📂 Load Foundation Config
+      shell: bash # Required for composite actions using 'run'
+      run: |
+        echo "SA_EMAIL=$(jq -r '.resources.service_account_email' ${{ inputs.config_file }})" >> $GITHUB_ENV
+        echo "WIF_PROVIDER=$(jq -r '.resources.wif_full_provider_name' ${{ inputs.config_file }})" >> $GITHUB_ENV
+        echo "STATE_BUCKET=$(jq -r '.resources.state_bucket' ${{ inputs.config_file }})" >> $GITHUB_ENV
+
+    - name: 🔐 Authenticate to Google Cloud
+      uses: google-github-actions/auth@v2
+      with:
+        # These variables were injected into GITHUB_ENV in the previous step
+        workload_identity_provider: ${{ env.WIF_PROVIDER }}
+        service_account: ${{ env.SA_EMAIL }}
+
+    - name: 📦 Setup OpenTofu
+      uses: opentofu/setup-opentofu@v1
+      with:
+        tofu_version: ${{ inputs.opentofu_version }}
+
+    - name: ⚙️ Setup Terragrunt
+      uses: gruntwork-io/setup-terragrunt@v3
+      with:
+        terragrunt_version: ${{ inputs.terragrunt_version }}
